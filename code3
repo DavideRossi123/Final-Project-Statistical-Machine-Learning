@@ -863,3 +863,30 @@ for (i in seq_len(nrow(grid))) {
 }
 sim <- do.call(rbind, results)
 write.csv(sim, "sim_results.csv", row.names = FALSE)
+
+
+
+
+# FAST SMOKE TEST: 1 replicate of every scenario (n = 200), all models
+grid_fast <- data.frame(scenario = names(scenarios), n_train = 200, rep = 1,
+                        stringsAsFactors = FALSE)
+
+set.seed(1)
+t0 <- Sys.time()
+fast <- do.call(rbind, lapply(seq_len(nrow(grid_fast)), function(i) {
+  cat(grid_fast$scenario[i], "\n")
+  run_one(grid_fast[i, ])
+}))
+cat("total:", round(difftime(Sys.time(), t0, units = "secs")), "seconds\n")
+
+# 1. all models present in every scenario? (expect 8 rows per scenario incl. Oracle)
+print(table(fast$scenario, fast$Model))
+
+# 2. any failed fits (NA)? (NPOM failing occasionally is OK, others should be 0)
+print(tapply(is.na(fast$RPS), fast$Model, sum))
+
+# 3. Oracle should have the lowest RPS in each scenario
+print(round(tapply(fast$RPS, list(fast$scenario, fast$Model), mean), 3))
+
+# 4. negative probabilities should only appear for NPOM_raw
+print(tapply(fast$Neg_probs, fast$Model, sum, na.rm = TRUE))
