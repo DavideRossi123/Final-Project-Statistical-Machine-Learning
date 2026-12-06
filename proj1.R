@@ -1,8 +1,7 @@
 # ==============================================================================
 # 1. FUNCTIONS SHARED BY SIMULATION AND REAL-DATA ANALYSIS ---------------------
 # ==============================================================================
-
-# Loading packages
+library(VGAM)   
 library(MASS)
 library(nnet)
 library(mgcv)
@@ -157,34 +156,75 @@ isotonic_repair <- function(F_raw, level_names = NULL) {
 # then combines the answers into class probabilities. 
 # Because the K−1 fits are independent, the cumulative curves can cross.
 
-fit_npom_lcum <- function(X, y_fac) {
-  y_num <- as.integer(y_fac)
-  K <- nlevels(y_fac)
-  Km1 <- K - 1L
-  X_glm <- cbind(1, -X)
-  th <- numeric(Km1)
-  B <- matrix(0, Km1, ncol(X))
-  for (k in seq_len(Km1)) {
-    fk <- suppressWarnings(glm.fit(X_glm, as.numeric(y_num <= k), family = binomial()))
-    th[k]  <- fk$coefficients[1L]
-    B[k, ] <- fk$coefficients[-1L]
-  }
-  B[is.na(B)] <- 0                       # aliased columns (can happen in tiny classes)
-  list(
-    theta = th,
-    beta_mat = B,
-    levels = levels(y_fac),
-    edf = Km1 * (ncol(X) + 1L)
-  )
-}
+# fit_npom_lcum <- function(X, y_fac) {
+#   y_num <- as.integer(y_fac)
+#   K <- nlevels(y_fac)
+#   Km1 <- K - 1L
+#   X_glm <- cbind(1, -X)
+#   th <- numeric(Km1)
+#   B <- matrix(0, Km1, ncol(X))
+#   for (k in seq_len(Km1)) {
+#     fk <- suppressWarnings(glm.fit(X_glm, as.numeric(y_num <= k), family = binomial()))
+#     th[k]  <- fk$coefficients[1L]
+#     B[k, ] <- fk$coefficients[-1L]
+#   }
+#   B[is.na(B)] <- 0                       # aliased columns (can happen in tiny classes)
+#   list(
+#     theta = th,
+#     beta_mat = B,
+#     levels = levels(y_fac),
+#     edf = Km1 * (ncol(X) + 1L)
+#   )
+# }
+# 
+# predict_npom_lcum <- function(fit, newx, isotonic = TRUE) {
+#   eta   <- sweep(-as.matrix(newx) %*% t(fit$beta_mat), 2L, fit$theta, "+")
+#   F_raw <- plogis(eta)
+#   if (isotonic)
+#     isotonic_repair(F_raw, fit$levels)
+#   else
+#     cumprobs_to_probs(F_raw, fit$levels)
+# }
+# ==============================================================================
+# Unregularized NPOM via VGAM (one set of coefficients per cut-point)
+# ==============================================================================
+# cumulative(parallel = FALSE, reverse = TRUE): eta_k = logit P(Y >= k+1)
+# => P(Y <= k) = 1 - plogis(eta_k). Curves can cross -> negative class probs.
+# Raw    : P(Y=k) = F_k - F_{k-1}  (may be negative; clipped later in metrics)
+# Iso    : isotonic_repair() projects each row of F onto increasing sequences.
 
-predict_npom_lcum <- function(fit, newx, isotonic = TRUE) {
-  eta   <- sweep(-as.matrix(newx) %*% t(fit$beta_mat), 2L, fit$theta, "+")
-  F_raw <- plogis(eta)
-  if (isotonic)
-    isotonic_repair(F_raw, fit$levels)
-  else
-    cumprobs_to_probs(F_raw, fit$levels)
+fit_npom_vglm <- function(train, maxit = 100) {
+  warn <- character(0)
+  fit <- withCallingHandlers(
+    VGAM::vglm(
+      y ~ .,
+      family  = VGAM::cumulative(link = "logitlink", parallel = FALSE, reverse = TRUE),
+      data    = train,
+      control = VGAM::vglm.control(maxit = maxit)    # default 30 is too low for non-PO with many covariates
+    ),
+    warning = function(w) {
+      warn <<- c(warn, conditionMessage(w))
+      invokeRestart("muffleWarning")
+    }
+  )
+  list(fit = fit, warn = warn, maxit = maxit)
+}
+npom_ok <- function(res, coef_max = 50) {
+  fit <- res$fit
+  b   <- coef(fit)
+  iter_ok <- tryCatch(fit@iter < res$maxit, error = function(e) TRUE)
+  !anyNA(b) &&
+    all(is.finite(b)) &&
+    max(abs(b)) < coef_max &&                          # separation / blow-up
+    iter_ok &&                                         # hit the iteration limit
+    !any(grepl("converge", res$warn, ignore.case = TRUE))
+}
+predict_npom_vglm <- function(fit, newdata, lv, isotonic = TRUE) {
+  eta <- as.matrix(VGAM::predictvglm(fit, newdata = newdata, type = "link"))
+  if (anyNA(eta) || any(!is.finite(eta)))
+    return(NULL)                                   # degenerate fit -> handled by caller
+  F_raw <- 1 - plogis(eta)                         # P(Y <= k), n x (K-1)
+  if (isotonic) isotonic_repair(F_raw, lv) else cumprobs_to_probs(F_raw, lv)
 }
 
 # ==============================================================================
@@ -664,14 +704,31 @@ g_onet <- function(alpha, tag) function(train, test) {
   setNames(list(pred(tn$best_idx), pred(tn$idx_1se)), paste0(tag, c("_min", "_1se")))
 }
 
+# g_npom_std <- function(train, test) {
+#   fit <- fit_npom_lcum(mat_of(train), train$y)
+#   Xte <- mat_of(test)
+#   list(
+#     NPOM_raw = predict_npom_lcum(fit, Xte, isotonic = FALSE),
+#     NPOM_iso = predict_npom_lcum(fit, Xte, isotonic = TRUE)
+#   )
+
 g_npom_std <- function(train, test) {
-  fit <- fit_npom_lcum(mat_of(train), train$y)
-  Xte <- mat_of(test)
-  list(
-    NPOM_raw = predict_npom_lcum(fit, Xte, isotonic = FALSE),
-    NPOM_iso = predict_npom_lcum(fit, Xte, isotonic = TRUE)
-  )
+  lv   <- levels(train$y)
+  na_P <- matrix(NA_real_, nrow(test), length(lv))
+  fail <- list(NPOM_raw = na_P, NPOM_iso = na_P)
+  
+  res <- tryCatch(fit_npom_vglm(train), error = function(e) NULL)
+  if (is.null(res) || !npom_ok(res))
+    return(fail)
+  
+  P_raw <- tryCatch(predict_npom_vglm(res$fit, test, lv, isotonic = FALSE), error = function(e) NULL)
+  P_iso <- tryCatch(predict_npom_vglm(res$fit, test, lv, isotonic = TRUE),  error = function(e) NULL)
+  if (is.null(P_raw) || is.null(P_iso))
+    return(fail)
+  
+  list(NPOM_raw = P_raw, NPOM_iso = P_iso)
 }
+
 
 g_npom_lasso <- function(type, tag)
   function(train, test) {
@@ -693,9 +750,9 @@ models <- list(
   Lasso    = g_onet(1, "Lasso"),
   # ENet     = g_onet(0.5, "ENet"),
   # Ridge    = g_onet(0, "Ridge"),
-  NPOM     = g_npom_std,
-  F1       = g_npom_lasso("adjacent_diff", "F1"),
-  F2       = g_npom_lasso("telescoping", "F2")
+  NPOM     = g_npom_std
+  #F1       = g_npom_lasso("adjacent_diff", "F1"),
+  #F2       = g_npom_lasso("telescoping", "F2")
 )
 
 # one_row() scores one model's predictions on the training and test parts 
@@ -764,49 +821,48 @@ run_one <- function(g) {
 }
 
 # SANITY CHECKKK
-# o <- do.call(ordinal_data, scenarios$baseline)
-# round(rbind(target = o$p0,
-#             train  = prop.table(table(o$train$y)),
-#             test   = prop.table(table(o$test$y))), 3)       # proportions should match the target
-# eta <- attr(o$test, "eta"); var(eta) / (var(eta) + pi^2/3)  # should be close to 0.30
-# 
-# o2 <- do.call(ordinal_data, scenarios$nonPO_full)
-# attr(o2$train, "prop_crossing")                              # share of rows where curves crossed
+o <- do.call(ordinal_data, scenarios$baseline)
+round(rbind(target = o$p0,
+            train  = prop.table(table(o$train$y)),
+            test   = prop.table(table(o$test$y))), 3)       # proportions should match the target
+eta <- attr(o$test, "eta"); var(eta) / (var(eta) + pi^2/3)  # should be close to 0.30
+
+o2 <- do.call(ordinal_data, scenarios$nonPO_full)
 
 # ==============================================================================
 # 3. SIMULATION RUNS
 # ==============================================================================
-# R        <- 500                                    # replicates per cell 
-# main_n   <- 600
-# sweep_sc <- intersect(c("baseline", "noise_10", "nonPO_full"), names(scenarios))
-# 
-# # Grid: one row per cell (scenario x training size x replicate).
-# # First block: every scenario at n = 600. Second block: key scenarios at n = 200 and 2000.
-# grid <- rbind(
-#   expand.grid(scenario = names(scenarios), n_train = main_n,
-#               rep = seq_len(R), stringsAsFactors = FALSE),
-#   expand.grid(scenario = sweep_sc, n_train = c(200, 2000),
-#               rep = seq_len(R), stringsAsFactors = FALSE)
-# )
-# cat("cells to run:", nrow(grid), "\n")
-# 
-# # --- Smoke test: ONE cell. Check the table and the time BEFORE the full run. ---
-# # Checks: Oracle has the lowest NLL; POM close to it; no NA rows.
-# i0 <- which(grid$scenario == "baseline" & grid$n_train == main_n)[1]
-# tm <- system.time(test_out <- run_one(grid[i0, ]))
-# print(test_out[, c("Model", "NLL", "RPS", "MZE", "Neg_probs", "Sec")], digits = 3, row.names = FALSE)
-# cat("one baseline cell took", round(tm[["elapsed"]]), "seconds\n")
-# 
-# # --- Full run (only after the smoke test looks right) ---
-# set.seed(611)                                   # set right before the loop, so it is reproducible
-# results <- vector("list", nrow(grid))
-# for (i in seq_len(nrow(grid))) {
-#   g <- grid[i, ]
-#   cat(sprintf("[%d/%d] %s | n=%d | rep=%d\n", i, nrow(grid), g$scenario, g$n_train, g$rep))
-#   results[[i]] <- run_one(g)
-# }
-# sim <- do.call(rbind, results)
-# write.csv(sim, "sim_results.csv", row.names = FALSE)
+R        <- 500                                    # replicates per cell
+main_n   <- 600
+sweep_sc <- intersect(c("baseline", "noise_10", "nonPO_full"), names(scenarios))
+
+# Grid: one row per cell (scenario x training size x replicate).
+# First block: every scenario at n = 600. Second block: key scenarios at n = 200 and 2000.
+grid <- rbind(
+  expand.grid(scenario = names(scenarios), n_train = main_n,
+              rep = seq_len(R), stringsAsFactors = FALSE),
+  expand.grid(scenario = sweep_sc, n_train = c(200, 2000),
+              rep = seq_len(R), stringsAsFactors = FALSE)
+)
+cat("cells to run:", nrow(grid), "\n")
+
+# --- Smoke test: ONE cell. Check the table and the time BEFORE the full run. ---
+# Checks: Oracle has the lowest NLL; POM close to it; no NA rows.
+i0 <- which(grid$scenario == "baseline" & grid$n_train == main_n)[1]
+tm <- system.time(test_out <- run_one(grid[i0, ]))
+print(test_out[, c("Model", "NLL", "RPS", "MZE", "Neg_probs", "Sec")], digits = 3, row.names = FALSE)
+cat("one baseline cell took", round(tm[["elapsed"]]), "seconds\n")
+
+# --- Full run (only after the smoke test looks right) ---
+set.seed(611)                                   # set right before the loop, so it is reproducible
+results <- vector("list", nrow(grid))
+for (i in seq_len(nrow(grid))) {
+  g <- grid[i, ]
+  cat(sprintf("[%d/%d] %s | n=%d | rep=%d\n", i, nrow(grid), g$scenario, g$n_train, g$rep))
+  results[[i]] <- run_one(g)
+}
+sim <- do.call(rbind, results)
+write.csv(sim, "sim_results.csv", row.names = FALSE)
 
 # ==============================================================================
 # 4. COLLECT RESULTS
@@ -944,7 +1000,7 @@ plan <- list(
                       mods = c("POM", "Multinom", "Lasso_min", "Lasso_1se")),
   Q6_nonPO     = list(scen = c("baseline","nonPO_half", "nonPO_full"), 
                       n = c(200, 600, 2000),
-                      mods = c("POM", "Multinom","NPOM_raw","NPOM_iso", "F1_min_iso", "F2_min_iso"))
+                      mods = c("POM", "Multinom","NPOM_raw","NPOM_iso"))
 )
 
 # MAIN TABLES FOR COMPARISONS --------------------------------------------------
@@ -963,6 +1019,34 @@ for (nm in names(plan)) {
   print(tab, digits = 3, row.names = FALSE)
   write.csv(tab, file.path("tables", paste0(nm, "_raw.csv")), row.names = FALSE)
 }
+
+# ------------------------------------------------------------------------------
+# Q6: NA PROPORTION OF EACH MODEL + COMPARISON ON MATCHED REPLICATES
+# ------------------------------------------------------------------------------
+sim$isNA <- is.na(sim$RPS)                                   # failed fit = NA in every metric
+na_tab <- aggregate(isNA ~ scenario + n_train + Model, data = sim, FUN = mean)
+names(na_tab)[4] <- "NA_prop"
+
+# (a) metrics together with the NA proportion
+q6 <- merge(pick_raw(raw, plan$Q6_nonPO), na_tab,
+            by = c("scenario", "n_train", "Model"), all.x = TRUE)
+q6$n_valid <- round((1 - q6$NA_prop) * max(sim$rep))
+q6 <- q6[order(q6$scenario, q6$n_train, q6$RPS), ]
+print(q6, digits = 3, row.names = FALSE)
+write.csv(q6, "tables/Q6_nonPO_raw_with_NA.csv", row.names = FALSE)
+
+# (b) same comparison, restricted to the replicates where NPOM fitted
+ok    <- sim[sim$Model == "NPOM_raw" & !sim$isNA, key]
+sim_m <- merge(sim, ok, by = key)
+
+matched <- aggregate(sim_m[, prim], sim_m[, grp], mean)
+q <- plan$Q6_nonPO
+q6_matched <- matched[matched$scenario %in% q$scen & matched$n_train %in% q$n &
+                        matched$Model %in% c(q$mods, "Oracle"), ]
+q6_matched <- q6_matched[order(q6_matched$scenario, q6_matched$n_train, q6_matched$RPS), ]
+print(q6_matched, digits = 3, row.names = FALSE)
+write.csv(q6_matched, "tables/Q6_nonPO_matched.csv", row.names = FALSE)
+
 ################################################################################
 
 # GAP FROM THE ORACLE TABLES ---------------------------------------------------
@@ -971,10 +1055,12 @@ pick <- function(tab, q) {
   t[order(t$scenario, t$n_train, t$RPS_gap), ]
 }
 for (nm in names(plan)) {
+  t_gap <- pick(main, plan[[nm]])
   cat("\n=====", nm, "=====  (gap to the Oracle: 0 = best possible)\n")
-  print(pick(main, plan[[nm]]), digits = 3, row.names = FALSE)
-  write.csv(tab, file.path("tables", paste0(nm, "_gap.csv")), row.names = FALSE)
+  print(t_gap, digits = 3, row.names = FALSE)
+  write.csv(t_gap, file.path("tables", paste0(nm, "_gap.csv")), row.names = FALSE)
 }
+
 
 # ---------------------------------------------------------------------
 # 4. SECONDARY CHECK (a): paired difference vs POM with 95% CI
@@ -1002,9 +1088,10 @@ paired <- function(q, ref = "POM") {
   out[order(out$scenario, out$n_train), ]
 }
 for (nm in names(plan)) {
+  t_pair <- paired(plan[[nm]])
   cat("\n=====", nm, "=====  (paired difference vs POM)\n")
-  print(paired(plan[[nm]]), digits = 3, row.names = FALSE)
-  write.csv(tab, file.path("tables", paste0(nm, "_paired.csv")), row.names = FALSE)
+  print(t_pair, digits = 3, row.names = FALSE)
+  write.csv(t_pair, file.path("tables", paste0(nm, "_paired.csv")), row.names = FALSE)
 }
 
 # ---------------------------------------------------------------------
@@ -1018,9 +1105,10 @@ agree <- function(q) {
   t[, c("scenario", "n_train", "Model", "RPS_rank", "MZE_rank", "MAE_rank", "same_ranking")]
 }
 for (nm in names(plan)) {
+  t_agree <- agree(plan[[nm]])
   cat("\n=====", nm, "=====  (ranks: 1 = best)\n")
-  print(agree(plan[[nm]]), row.names = FALSE)
-  write.csv(tab, file.path("tables", paste0(nm, "_agreement.csv")), row.names = FALSE)
+  print(t_agree, row.names = FALSE)
+  write.csv(t_agree, file.path("tables", paste0(nm, "_agreement.csv")), row.names = FALSE)
 }
 
 # # ---------------------------------------------------------------------
@@ -1054,3 +1142,5 @@ for (nm in names(plan)) {
 #   theme_minimal(base_size = 10) +
 #   theme(legend.position = "bottom", axis.text.x = element_blank())
 # ggsave("fig_gap_n600.png", fig_600, width = 12, height = 6.5, dpi = 200)
+
+
